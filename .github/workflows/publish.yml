@@ -13,6 +13,8 @@ jobs:
   publish:
     if: github.repository == 'Helms-AI/mcp-kit-ts'
     runs-on: ubuntu-latest
+    outputs:
+      published: ${{ steps.meta.outputs.published }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -27,3 +29,54 @@ jobs:
       - run: npm publish --ignore-scripts
         env:
           NODE_AUTH_TOKEN: ${{ github.token }}
+      - id: meta
+        run: |
+          name=$(node -p "require('./package.json').name")
+          version=$(node -p "require('./package.json').version")
+          echo "published=$name@$version" >> "$GITHUB_OUTPUT"
+
+  notify-consumers:
+    needs: publish
+    if: needs.publish.outputs.published != '' && vars.PACKAGE_CONSUMER_REPOS != ''
+    runs-on: ubuntu-latest
+    permissions: {}
+    env:
+      HAS_SITE_KEY: ${{ secrets.HELMS_SITE_APP_PRIVATE_KEY != '' }}
+      PUBLISHED: ${{ needs.publish.outputs.published }}
+      RAW_REPOS: ${{ vars.PACKAGE_CONSUMER_REPOS }}
+    steps:
+      - name: Extract Helms-AI consumer repo names
+        id: list
+        run: |
+          repos=$(jq -rn --arg raw "$RAW_REPOS" '
+            $raw | split(",") | map(gsub("^\\s+|\\s+$"; "") | select(startswith("Helms-AI/")) | sub("^Helms-AI/"; "")) | unique | join(",")')
+          echo "repos=$repos" >> "$GITHUB_OUTPUT"
+
+      - name: Mint Helms AI Site Sync token
+        id: site
+        if: env.HAS_SITE_KEY == 'true' && steps.list.outputs.repos != ''
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: Iv23likTK8TV55XKzwy1
+          private-key: ${{ secrets.HELMS_SITE_APP_PRIVATE_KEY }}
+          owner: Helms-AI
+          repositories: ${{ steps.list.outputs.repos }}
+          permission-contents: write
+
+      - name: Dispatch ryanhelms-package-published to consumers
+        if: steps.site.outputs.token != '' && steps.list.outputs.repos != ''
+        env:
+          GH_TOKEN: ${{ steps.site.outputs.token }}
+          REPOS: ${{ steps.list.outputs.repos }}
+        run: |
+          IFS=',' read -ra LIST <<< "$REPOS"
+          for name in "${LIST[@]}"; do
+            repo="Helms-AI/$name"
+            echo "Dispatching ryanhelms-package-published ($PUBLISHED) -> $repo"
+            gh api "repos/${repo}/dispatches" \
+              -f event_type="ryanhelms-package-published" \
+              -f "client_payload[packages]=${PUBLISHED}" \
+              -f "client_payload[source_sha]=${GITHUB_SHA}" \
+              || echo "::warning::Failed to dispatch to $repo."
+          done
